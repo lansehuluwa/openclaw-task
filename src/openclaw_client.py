@@ -577,7 +577,7 @@ async def openclaw_check_readyz(client: OpenClawClient) -> None:
 
 
 def make_openclaw_execute_with_retry(client: OpenClawClient):
-    """返回 openclaw 专用的 execute_with_retry 闭包 (含 history fallback + gateway 重连)"""
+    """返回 OpenClaw 执行闭包,包含 history 兜底和连接重试。"""
 
     async def execute_with_retry(agent, query_text: str, options):
         max_attempts = EXECUTION_MAX_ATTEMPTS
@@ -628,220 +628,99 @@ def make_openclaw_execute_with_retry(client: OpenClawClient):
                 )
 
         async def fetch_history() -> List[dict[str, Any]]:
-            try:
-                return await agent._client.gateway.chat_history(
-                    agent.session_key,
-                    limit=EXECUTION_HISTORY_FALLBACK_LIMIT,
-                )
-            except Exception as e:
-                logger.debug("chat.history 兜底查询失败: %s", e)
-                return []
+            return await client.gateway.chat_history(
+                agent.session_key, limit=EXECUTION_HISTORY_FALLBACK_LIMIT,
+            )
 
         def find_new_assistant_text(
             before: List[dict[str, Any]],
             after: List[dict[str, Any]],
+            wait_for_recovery: bool = False,
         ) -> str:
-            before_signatures = {
-                (
-                    str(message.get("role", "")),
-                    extract_message_text(message),
-                    str(message.get("timestamp", "")),
-                    str(message.get("id", "")),
+            """只取本轮最终回复;失败抛错,工具调用继续等待。"""
+            def signature(message):
+                return (
+                    message.get("role"), extract_message_text(message),
+                    str(message.get("timestamp", "")), str(message.get("id", "")),
+                    message.get("stopReason") or message.get("stop_reason"),  # 终态变化也算新结果
                 )
-                for message in before
-                if isinstance(message, dict)
-            }
-            new_messages = []
-            for message in after:
-                if not isinstance(message, dict):
+
+            before_signatures = {signature(m) for m in before if isinstance(m, dict)}  # 排除执行前的旧消息
+            for message in reversed(after):  # 只判断最近一条新增的 assistant 消息
+                if not isinstance(message, dict) or signature(message) in before_signatures:
                     continue
-                signature = (
-                    str(message.get("role", "")),
-                    extract_message_text(message),
-                    str(message.get("timestamp", "")),
-                    str(message.get("id", "")),
-                )
-                if signature not in before_signatures:
-                    new_messages.append(message)
-            for message in reversed(new_messages):
                 if is_assistant_message(message):
                     text = extract_message_text(message)
-                    if text:
-                        return text
+                    reason = str(message.get("stopReason") or message.get("stop_reason") or "").lower()
+                    error = message.get("errorMessage") or message.get("error_message")
+                    raise_if_unrecoverable_compaction(error)
+                    raise_if_unrecoverable_compaction(text)
+                    if reason in {"aborted", "error", "timeout", "length", "max_tokens"}:
+                        if wait_for_recovery and reason == "error" and "context overflow" in f"{error or ''}\n{text}".lower():
+                            return ""  # 等待网关自动压缩恢复
+                        raise RuntimeError(error or f"Agent ended with {reason}")  # 交给执行器判失败
+                    return text if reason in {"stop", "complete", "end_turn"} else ""  # 工具中间消息继续等待
             return ""
 
         async def history_fallback(
             before_history: List[dict[str, Any]],
             max_polls: int = EXECUTION_HISTORY_FALLBACK_MAX_POLLS,
             poll_interval: float = EXECUTION_HISTORY_FALLBACK_POLL_INTERVAL_SECONDS,
+            wait_for_recovery: bool = False,
         ) -> Optional[str]:
+            """只轮询历史,不补发消息。"""
             for poll in range(1, max_polls + 1):
-                await asyncio.sleep(poll_interval)
+                if poll > 1:  # 首次立即检查,已结束的任务不再额外等待
+                    await asyncio.sleep(poll_interval)
                 try:
                     after_history = await fetch_history()
                 except Exception as e:
                     logger.debug("history_fallback 第 %d/%d 次查询失败: %s", poll, max_polls, e)
                     continue
-                text = find_new_assistant_text(before_history, after_history)
+                text = find_new_assistant_text(before_history, after_history, wait_for_recovery)
                 if text:
-                    logger.info(
-                        "execute 返回空内容,但第 %d 次 history 轮询获取到回复 (等待 %.0fs)",
-                        poll, poll * poll_interval,
-                    )
+                    logger.info("第 %d 次 history 轮询取得最终回复", poll)
                     return text
-                logger.debug(
-                    "history_fallback 第 %d/%d 次轮询,暂无新回复",
-                    poll, max_polls,
-                )
             return None
 
-        async def poll_after_empty(
-            before_history: List[dict[str, Any]],
-        ) -> Optional[dict[str, Any]]:
-            """空回复后的**纯轮询**: 只等 history 出现新回复, 不向 agent 补发任何消息。
-
-            execute 返回空内容不代表这一轮失败 —— 常见于 agent 还在跑长工具调用/
-            长生成, 而本次订阅先结束了。此时补发"继续"会在轨迹里插一条无依据的
-            user 消息, 把"agent 自己接着干"改写成"用户催办", 并且可能让服务端把
-            同一任务当成新的一轮重跑。所以只轮询: 每 30s 查一次 history, 最多等
-            30 分钟, 拿到新回复就当作本轮结果返回。
-
-            返回 dict(含 content/stop_reason) 或 None(等满预算仍无回复)。
-            """
-            logger.warning(
-                "agent 返回空内容,不补发'继续';转入纯轮询 history (最多 %d 次 × %.0fs ≈ %.0f 分钟)",
-                EXECUTION_EMPTY_REPLY_POLL_MAX_POLLS,
-                EXECUTION_EMPTY_REPLY_POLL_INTERVAL_SECONDS,
-                EXECUTION_EMPTY_REPLY_POLL_MAX_POLLS
-                * EXECUTION_EMPTY_REPLY_POLL_INTERVAL_SECONDS / 60,
-            )
-            text = await history_fallback(
-                before_history,
-                max_polls=EXECUTION_EMPTY_REPLY_POLL_MAX_POLLS,
-                poll_interval=EXECUTION_EMPTY_REPLY_POLL_INTERVAL_SECONDS,
-            )
-            if not text:
-                return None
-            return {"content": text, "stop_reason": "complete"}
-
-        # 空回复一律"只轮询、不催发": 等满 poll_after_empty 的预算仍无回复就上抛。
-        # 不向 agent 补发"继续"、也不重发原 query, 轨迹里因此不会多出无依据的输入。
-        attempt_query = query_text
-        continued_after_empty = False
-
+        # 重试沿用首次发送前的基线,避免漏掉原请求的回复。
+        before_history = await fetch_history()  # 读取失败直接上抛,避免把旧回复当作新结果
         for attempt in range(1, max_attempts + 1):
-            before_history = await fetch_history()
             try:
-                result = await agent.execute(attempt_query, options=options)
-                if result is None:
-                    # 拿不到结果对象也是空回复的一种, 同样先纯轮询再判失败
-                    polled_null = await poll_after_empty(before_history)
-                    if polled_null:
-                        raise_if_unrecoverable_compaction(polled_null["content"])
-                        return ExecutionResult(
-                            success=True,
-                            content=polled_null["content"],
-                            stop_reason=polled_null["stop_reason"],
-                        ), True
-                    raise RuntimeError("Agent returned empty reply: result is None")
-                if attempt_query == "真棒" or attempt_query == "好吧":
-                    print(f"openclaw res={result}")
-                content = getattr(result, "content", None)
-                has_content = (
-                    bool(content.strip())
-                    if isinstance(content, str)
-                    else bool(content)
+                result = await agent.execute(query_text, options=options)
+                if result is not None:
+                    reason = str(result.stop_reason or "").lower()
+                    error_message = result.error_message or ""
+                    raise_if_unrecoverable_compaction(error_message)
+                    raise_if_unrecoverable_compaction(result.content)
+                    # SDK 的通用无响应提示允许兜底;明确失败直接抛错。
+                    no_response = reason == "error" and error_message.startswith("Agent completed with no response")
+                    if not no_response and (
+                        reason in {"aborted", "error", "timeout", "length", "max_tokens"} or not result.success
+                    ):
+                        raise RuntimeError(error_message or f"Agent ended with {reason}")  # 有部分文本也不能算成功
+                    if result.success and result.content.strip() and reason in {"complete", "stop", "end_turn"}:
+                        return result, False  # 原始结果,未经过 history 兜底
+
+                text = await history_fallback(
+                    before_history,
+                    max_polls=EXECUTION_EMPTY_REPLY_POLL_MAX_POLLS,
+                    poll_interval=EXECUTION_EMPTY_REPLY_POLL_INTERVAL_SECONDS,
                 )
-                if has_content:
-                    raise_if_unrecoverable_compaction(content)
-                    return result, continued_after_empty
-
-                # 空回复: 只轮询 history, 不补发"继续"催 agent 重跑。
-                polled = await poll_after_empty(before_history)
-                if polled:
-                    raise_if_unrecoverable_compaction(polled["content"])
-                    return result.model_copy(
-                        update={
-                            "success": True,
-                            "content": polled["content"],
-                            "stop_reason": result.stop_reason or polled["stop_reason"],
-                            "error_message": None,
-                        }
-                    ), True
-
-                error_message = getattr(result, "error_message", None)
-                raise_if_unrecoverable_compaction(error_message)
-                if error_message and not str(error_message).startswith(
-                    "Agent completed with no response"
-                ):
-                    raise RuntimeError(error_message)
-
-                raise RuntimeError(
-                    "Agent returned empty content and chat.history had no new assistant reply"
-                )
+                if text:
+                    return ExecutionResult(success=True, content=text, stop_reason="complete"), True  # 标记兜底证据
+                raise RuntimeError("Agent returned no terminal reply after chat.history polling")
             except AgentExecutionError as e:
                 msg = str(e).lower()
-                if AUTO_COMPACTION_UNRECOVERABLE_MARKER in msg:
-                    logger.error(
-                        "检测到不可恢复的 auto-compaction 终态，立即终止当前 agent-loop"
+                raise_if_unrecoverable_compaction(str(e))
+                if "context overflow" in msg:
+                    # SDK 可能先报错,给网关自动压缩留出恢复时间。
+                    text = await history_fallback(
+                        before_history, max_polls=10, wait_for_recovery=True,  # 只暂缓上下文溢出错误
                     )
-                    raise RuntimeError(str(e)) from e
-                if "llm request failed" in msg:
-                    reason = "llm request failed"
-                else:
-                    # 其它 AgentExecutionError 直接上抛,不重试
-                    logger.error("AgentExecutionError,直接上抛: %s", e)
-                    raise
-                logger.warning(
-                    "%s (第 %d/%d 次): %s，先查 history 看旧 run 是否已完成",
-                    reason, attempt, max_attempts, e,
-                )
-                await asyncio.sleep(60)
-                fallback_text = await history_fallback(before_history)
-                if fallback_text:
-                    raise_if_unrecoverable_compaction(fallback_text)
-                    logger.info("%s但 agent 已完成,从 history 获取到回复", reason)
-                    return ExecutionResult(
-                        success=True,
-                        content=fallback_text,
-                        stop_reason="complete",
-                    ), True
-                if attempt >= max_attempts:
-                    logger.error("%s且 history 无兜底,已达最大重试次数 %d", reason, max_attempts)
-                    raise
-                # llm request failed: 等待后发送"继续"提示 agent 恢复执行
-                logger.warning(
-                    "llm request failed,第 %d/%d 次重试发送'继续'提示 agent 恢复",
-                    attempt, max_attempts,
-                )
-                try:
-                    result = await agent.execute("继续", options=options)
-                    retry_content = (
-                        getattr(result, "content", None)
-                        if result is not None
-                        else None
-                    )
-                    retry_has_content = (
-                        bool(retry_content.strip())
-                        if isinstance(retry_content, str)
-                        else bool(retry_content)
-                    )
-                    if retry_has_content:
-                        raise_if_unrecoverable_compaction(retry_content)
-                        logger.info("'继续'重试成功,agent 恢复执行")
-                        return result, True
-                except Exception as retry_e:
-                    if AUTO_COMPACTION_UNRECOVERABLE_MARKER in str(retry_e).lower():
-                        raise RuntimeError(str(retry_e)) from retry_e
-                    logger.warning("'继续'重试也失败: %s", retry_e)
-                attempt_query = "继续"
-                continued_after_empty = True
-                logger.warning(
-                    "history 也无结果,第 %d/%d 次重试前等待 %d 秒",
-                    attempt, max_attempts, EXECUTION_RETRY_WAIT_SECONDS,
-                )
-                await asyncio.sleep(EXECUTION_RETRY_WAIT_SECONDS)
-                continue
+                    if text:
+                        return ExecutionResult(success=True, content=text, stop_reason="complete"), True
+                raise
             except (GatewayError, asyncio.TimeoutError) as e:
                 # 确定性非法请求(如空消息体 → 网关 "message or attachment required")
                 # 不是连接异常:重试/history_fallback 都救不了,反而空转约一小时。
@@ -861,15 +740,9 @@ def make_openclaw_execute_with_retry(client: OpenClawClient):
                     except GatewayError:
                         logger.warning("gateway 重连未恢复")
 
-                fallback_text = await history_fallback(before_history)
-                if fallback_text:
-                    raise_if_unrecoverable_compaction(fallback_text)
-                    logger.info("WS 断开但 agent 已完成,从 history 获取到回复")
-                    return ExecutionResult(
-                        success=True,
-                        content=fallback_text,
-                        stop_reason="complete",
-                    ), True
+                text = await history_fallback(before_history)  # 重连后先查原会话,避免直接重跑
+                if text:
+                    return ExecutionResult(success=True, content=text, stop_reason="complete"), True
 
                 if attempt >= max_attempts:
                     raise
@@ -878,32 +751,5 @@ def make_openclaw_execute_with_retry(client: OpenClawClient):
                     attempt, max_attempts, EXECUTION_RETRY_WAIT_SECONDS,
                 )
                 await asyncio.sleep(EXECUTION_RETRY_WAIT_SECONDS)
-                continue
-            except RuntimeError as e:
-                msg = str(e).lower()
-                if AUTO_COMPACTION_UNRECOVERABLE_MARKER in msg:
-                    logger.error(
-                        "检测到不可恢复的 auto-compaction 终态，立即终止当前 agent-loop；"
-                        "不向原 session 发送“继续”"
-                    )
-                    raise
-                if "agent returned empty" not in msg:
-                    raise
-                # 空回复已经在上面的 poll_after_empty 里等满了轮询预算, 仍无回复才算
-                # 这一轮真的没产出。此时**不补发"继续"、也不重发原 query** ——
-                # 两者都会在轨迹里多出一条没有用户依据的输入, 并可能让服务端把同一
-                # 任务当成新的一轮重跑。直接上抛, 由 executor 决定后续。
-                logger.error(
-                    "agent 返回空内容,且 history 纯轮询 %.0f 秒后仍无新回复;不补发'继续': %s",
-                    EXECUTION_EMPTY_REPLY_POLL_MAX_POLLS
-                    * EXECUTION_EMPTY_REPLY_POLL_INTERVAL_SECONDS,
-                    e,
-                )
-                raise RuntimeError(
-                    f"Agent returned empty content and no new reply appeared in "
-                    f"chat.history after "
-                    f"{EXECUTION_EMPTY_REPLY_POLL_MAX_POLLS * EXECUTION_EMPTY_REPLY_POLL_INTERVAL_SECONDS:.0f}s "
-                    f"of polling"
-                ) from e
 
     return execute_with_retry
