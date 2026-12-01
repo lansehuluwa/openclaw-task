@@ -1,9 +1,12 @@
 import os
 import json
+import anyio
 import httpx
 import asyncio
 import logging
+import re
 import sys
+import time
 import traceback
 import socket
 from contextlib import ExitStack
@@ -16,6 +19,8 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from typing import Any, Dict, List, Optional, AsyncIterator
 from fastapi.responses import JSONResponse, StreamingResponse, Response
+from starlette.requests import ClientDisconnect
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from print_stats_summary import TRAJECTORY_DIR, statistic_tokens
 
@@ -38,9 +43,130 @@ TRUST_ENV = os.getenv("TRUST_ENV", "true").lower() == "true"
 # 全局默认：重试次数（不从环境变量读取）
 MAX_RETRIES = 20
 
+_MODEL_ENDPOINTS = {"/v1/messages", "/v1/responses", "/v1/chat/completions", "/chat/completions"}
+_SECRET_IN_PREVIEW = re.compile(
+    r"""(?i)\b(?:sk-[\w-]{4,}|bearer\s+\S+|(?:api[ _-]?key|token|password)["']?\s*[:=]\s*["']?(?:bearer\s+)?\S+)"""
+)
+_USER_PREVIEW_LENGTH = 24
+
+
+def _last_user_preview(body: dict[str, Any]) -> str:
+    content = body.get("messages", body.get("input"))
+    if isinstance(content, list):
+        for message in reversed(content):
+            if not isinstance(message, dict) or message.get("role") != "user":
+                continue
+            parts = message.get("content")
+            if isinstance(parts, list):
+                blocks = [block for block in parts if isinstance(block, dict)]
+                if blocks and all(block.get("type") == "tool_result" for block in blocks):
+                    continue  # Anthropic 用 user 角色承载工具回传。
+                parts = " ".join(block["text"] for block in blocks
+                                 if block.get("type") in ("text", "input_text") and isinstance(block.get("text"), str))
+            content = parts
+            break
+    if not isinstance(content, str):
+        return ""
+    text = _SECRET_IN_PREVIEW.sub("[已遮蔽]", " ".join(content.split()))
+    return text[:_USER_PREVIEW_LENGTH] + ("…" if len(text) > _USER_PREVIEW_LENGTH else "")
+
+
+def _usage_tokens(usage: Any, protocol: str) -> tuple[Optional[int], Optional[int]]:
+    if not isinstance(usage, dict):
+        return None, None
+
+    def count(*fields: str, add: bool = False) -> Optional[int]:
+        values = (usage.get(field) for field in fields)
+        valid = [value for value in values if type(value) is int and value >= 0]
+        if not valid:
+            return None
+        return sum(valid) if add else next((value for value in valid if value), 0)
+
+    if protocol == "anthropic":
+        return count("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", add=True), count("output_tokens")
+    return count("input_tokens", "prompt_tokens"), count("output_tokens", "completion_tokens")
+
+
+class _ModelStreamingResponse(StreamingResponse):
+    async def stream_response(self, send: Send) -> None:
+        try:
+            await super().stream_response(send)
+        finally:
+            # 客户端可能在发送一块数据时断开，此时生成器仍停在 yield。
+            # 先完成轨迹与用量收尾，外层中间件才能记录已收到的用量。
+            with anyio.CancelScope(shield=True):
+                await self.body_iterator.aclose()
+
+
+class _RequestSummaryMiddleware:
+    """在 ASGI 请求结束时汇总一次，流式请求等待实际发送完毕或断开。"""
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["method"] != "POST" or scope["path"] not in _MODEL_ENDPOINTS:
+            await self.app(scope, receive, send)
+            return
+
+        state = scope.setdefault("state", {})
+        state["request_id"] = uuid4().hex
+        state["started"] = datetime.now().astimezone()
+        started_monotonic = time.perf_counter()
+        http_status = None
+        response_complete = False
+        error_type = None
+
+        async def send_with_status(message: Message) -> None:
+            nonlocal http_status, response_complete
+            await send(message)
+            if message["type"] == "http.response.start":
+                http_status = message["status"]
+            elif message["type"] == "http.response.body" and not message.get("more_body", False):
+                response_complete = True
+
+        try:
+            await self.app(scope, receive, send_with_status)
+        except ClientDisconnect:
+            raise
+        except Exception as exc:
+            error_type = type(exc).__name__
+            raise
+        finally:
+            ended = datetime.now().astimezone()
+            index = state.get("response_index", {})
+            # SSE 用索引里的协议终态，HTTP 200 可能只代表连接建立。
+            status = index.get("stream_status") or ("SUCCESS" if index.get("success") else "FAILED")
+            upstream_status = index.get("status_code")
+            if error_type:
+                status, http_status = "FAILED", http_status or 500
+            elif not response_complete and status == "SUCCESS":
+                status = "SUCCESS_CLIENT_CLOSED"
+            elif not response_complete and not index:
+                status = "CLIENT_CANCELLED"
+            error_type = error_type or index.get("error_type") or index.get("error_code")
+            if status == "FAILED" and not error_type:
+                error_type = "upstream_http_error" if (upstream_status or 0) >= 400 else "upstream_error"
+
+            body = state.get("body", {})
+            tok_in, tok_out = index.get("tok_in"), index.get("tok_out")
+            logging.log(
+                logging.INFO if status in ("SUCCESS", "SUCCESS_CLIENT_CLOSED") else logging.WARNING,
+                "请求结束 status=%s request_id=%s sandbox_id=%s provider=%r model=%r endpoint=%s stream=%s "
+                "http_status=%s upstream_status=%s attempts=%d start=%s end=%s duration_ms=%.1f "
+                "input_tokens=%s output_tokens=%s user_preview=%r error_type=%s",
+                status, state["request_id"], SANDBOX_ID, state.get("provider", "unknown"),
+                state.get("model", "unknown"), scope["path"], bool(body.get("stream")) if "body" in state else "unknown",
+                http_status or "unknown", upstream_status or "unknown", index.get("total_attempts", 0),
+                state["started"].isoformat(timespec="milliseconds"), ended.isoformat(timespec="milliseconds"),
+                (time.perf_counter() - started_monotonic) * 1000,
+                tok_in if tok_in is not None else "unknown", tok_out if tok_out is not None else "unknown",
+                _last_user_preview(body), error_type or "-",
+            )
+
+
 app = FastAPI(title="Anthropic+OpenAI Proxy (FastAPI)")
-
-
+app.add_middleware(_RequestSummaryMiddleware)
 
 
 async def get_x_auth_token(request) -> str:
@@ -185,13 +311,16 @@ def _resp_to_obj(r):  # httpx.Response -> dict
 
 
 def _append_index(req: Request, protocol: str, model: str, response: dict,
-                  tok_in: int = 0, tok_out: int = 0, success: bool = True,
+                  tok_in: Optional[int] = None, tok_out: Optional[int] = None,
+                  success: bool = True,
                   total_attempts: int = 1, error_message: Any = None,
                   stream_done: Optional[bool] = None):
     """将本次请求、响应写入小时 JSONL，并追加字节位置索引。"""
     state = req.state
     ts = state.started.strftime("%Y%m%d%H%M%S%f")[:-3]
     status = response.get("status_code")
+    if stream_done is None and success and isinstance(response.get("json"), dict):
+        tok_in, tok_out = _usage_tokens(response["json"].get("usage"), protocol)
     # 只对流式请求按结束标记和关闭异常分类，明确的 HTTP/SSE 错误仍优先判失败。
     stream_status = None
     if stream_done is not None:
@@ -226,8 +355,60 @@ def _append_index(req: Request, protocol: str, model: str, response: dict,
             trace["exception"] = traceback.format_exception(error_message)
     elif stream_status == "SUCCESS_CLIENT_CLOSED":
         trace["exception"] = traceback.format_exception(error_message)
+    state.response_index = {**index, "error_code": response.get("error")}
     index["offset"], index["length"] = _dump_json(TRAJECTORY_DIR / index["file"], trace)
-    _dump_json(TRAJECTORY_DIR / "index.jsonl", index)
+    _dump_json(TRAJECTORY_DIR / "index.jsonl", {**index, "tok_in": tok_in or 0, "tok_out": tok_out or 0})
+
+
+def _append_stream_index(
+    req: Request, protocol: str, model: str, chunks: list[Any], raw: bytearray,
+    status: Optional[int], connected: bool, attempts: int, error: Any,
+) -> None:
+    anthropic = protocol == "anthropic"
+    stop_type = "message_stop" if anthropic else (
+        "response.completed" if req.url.path.endswith("/responses") else None
+    )
+    stream_done = False
+    tok_in = tok_out = None
+    # 仅解析完整事件，合并多行 data，兼容 LF、CRLF 与 CR。
+    text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    for event in text.split("\n\n")[:-1]:
+        data = "\n".join(line[5:].removeprefix(" ") for line in event.split("\n")
+                         if line == "data" or line.startswith("data:"))
+        if not data:
+            continue
+        if data == "[DONE]":
+            stream_done = stream_done or stop_type is None
+            continue
+        try:
+            chunk = json.loads(data)
+        except json.JSONDecodeError:
+            error = data
+            continue
+        chunks.append(chunk)
+        if not isinstance(chunk, dict):
+            continue
+        kind = chunk.get("type")
+        stream_done = stream_done or (stop_type is not None and kind == stop_type)
+        if kind == "error" or (not anthropic and (chunk.get("error") or kind in (
+            "response.failed", "response.incomplete",
+        ))):
+            error = data
+
+        nested = chunk.get("message" if anthropic else "response")
+        inner = nested.get("usage") if isinstance(nested, dict) else None
+        outer = chunk.get("usage")
+        chunk_in, chunk_out = _usage_tokens((inner or outer) if anthropic else (outer or inner), protocol)
+        # Anthropic 取后续的累计用量，OpenAI 沿用首次非零用量。
+        if chunk_in is not None and (not tok_in or (anthropic and chunk_in)):
+            tok_in = chunk_in
+        if chunk_out is not None and (not tok_out or (anthropic and chunk_out)):
+            tok_out = chunk_out
+
+    _append_index(req, protocol, model, {
+        "type": f"{protocol}_passthrough_sse_capture", "chunks": chunks,
+        "headers": {"content-type": "text/event-stream"}, "status_code": status,
+    }, tok_in, tok_out, success=connected, total_attempts=attempts, error_message=error, stream_done=stream_done)
 
 
 @app.post("/v1/messages")
@@ -235,6 +416,7 @@ async def anthropic_messages(req: Request):
     """anthropic透传"""
     body = await req.json()
     stream = bool(body.get("stream", False))
+    req.state.body = dict(body)
     body_model = body.get("model")
     ban_explore = BAN_EXPLORE
 
@@ -247,9 +429,7 @@ async def anthropic_messages(req: Request):
         model = _resolve_model_name(base_model or "byenv")
     else:
         model = _resolve_model_name(body_model)
-    req.state.request_id = uuid4().hex
-    req.state.started = datetime.now()
-    req.state.body = dict(body)
+    req.state.model = model
     host, port = req.scope["server"][:2]
     listeners = req.app.state.listeners
     req.state.provider, target = listeners.get((host, port)) or listeners[("0.0.0.0", port)]
@@ -302,7 +482,7 @@ async def anthropic_messages(req: Request):
 
         if not success:
             if r is not None:
-                _append_index(req, "anthropic", model, _resp_to_obj(r), 0, 0, success=False, total_attempts=upstream_attempts, error_message=last_exception if last_exception is not None else r.text)
+                _append_index(req, "anthropic", model, _resp_to_obj(r), success=False, total_attempts=upstream_attempts, error_message=last_exception if last_exception is not None else r.text)
                 return Response(
                     content=r.content,
                     status_code=r.status_code,
@@ -310,21 +490,13 @@ async def anthropic_messages(req: Request):
                 )
             else:
                 error_msg = str(last_exception) if last_exception else "unknown"
-                _append_index(req, "anthropic", model, {"error": "max_retries_exceeded", "detail": error_msg}, 0, 0, success=False, total_attempts=upstream_attempts, error_message=last_exception)
+                _append_index(req, "anthropic", model, {"error": "max_retries_exceeded", "detail": error_msg}, success=False, total_attempts=upstream_attempts, error_message=last_exception)
                 return JSONResponse(
                     status_code=502,
                     content={"type": "error", "error": {"type": "max_retries_exceeded", "message": f"上游多次失败({MAX_RETRIES}次): {error_msg}"}},
                 )
 
-        tok_in, tok_out = 0, 0
-        try:
-            resp_json = r.json()
-            usage = resp_json.get("usage", {})
-            tok_in = (usage.get("input_tokens") or 0) + (usage.get("cache_creation_input_tokens") or 0) + (usage.get("cache_read_input_tokens") or 0)
-            tok_out = usage.get("output_tokens") or 0
-        except Exception:
-            pass
-        _append_index(req, "anthropic", model, _resp_to_obj(r), tok_in, tok_out, success=True, total_attempts=upstream_attempts)
+        _append_index(req, "anthropic", model, _resp_to_obj(r), success=True, total_attempts=upstream_attempts)
         return Response(
             content=r.content,
             status_code=r.status_code,
@@ -453,42 +625,12 @@ async def anthropic_messages(req: Request):
             err_event = {"type": "error", "error": {"type": "connection_error", "message": str(e)}}
             yield f"event: error\ndata: {json.dumps(err_event, ensure_ascii=False)}\n\n".encode("utf-8")
         finally:
-            log_error = sys.exc_info()[1] or log_error
+            _append_stream_index(
+                req, "anthropic", model, up_chunks, log_buf, upstream_status,
+                connection_established, upstream_attempts, sys.exc_info()[1] or log_error,
+            )
 
-            # 按完整 SSE 事件合并多行 data；LF、CRLF、CR 均支持，末尾半条事件不解析。
-            sse_text = log_buf.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
-            for event in sse_text.split("\n\n")[:-1]:
-                data_part = "\n".join(line[5:].removeprefix(" ") for line in event.split("\n")
-                                      if line == "data" or line.startswith("data:"))
-                if data_part and data_part != "[DONE]":
-                    try:
-                        chunk = json.loads(data_part)
-                        up_chunks.append(chunk)
-                        if isinstance(chunk, dict) and chunk.get("type") == "error":
-                            log_error = data_part
-                    except json.JSONDecodeError:
-                        log_error = data_part
-
-            # 同次遍历读取上游 usage 和 Anthropic 的 message_stop，不估算 Token。
-            stream_done = False
-            _tok_in, _tok_out = 0, 0
-            for _c in up_chunks:
-                if isinstance(_c, dict):
-                    stream_done = stream_done or _c.get("type") == "message_stop"
-                    _u = _c.get("message", {}).get("usage") or _c.get("usage") or {}
-                    if _u:
-                        _tok_in = ((_u.get("input_tokens") or 0) + (_u.get("cache_creation_input_tokens") or 0) + (_u.get("cache_read_input_tokens") or 0)) or _tok_in
-                        _tok_out = _u.get("output_tokens") or _tok_out
-
-            # 统一分类时保留关闭异常原文；成功与否由协议完成状态决定。
-            _append_index(req, "anthropic", model, {
-                "type": "anthropic_passthrough_sse_capture", "chunks": up_chunks,
-                "headers": {"content-type": "text/event-stream"},
-                "status_code": upstream_status,
-            }, _tok_in, _tok_out, success=connection_established,
-                total_attempts=upstream_attempts, error_message=log_error, stream_done=stream_done)
-
-    return StreamingResponse(
+    return _ModelStreamingResponse(
         anthropic_sse_passthrough(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
@@ -507,6 +649,7 @@ async def openai_chat_completions(req: Request):
     """
     body = await req.json()
     stream = bool(body.get("stream", False))
+    req.state.body = dict(body)
     body_model = body.get("model")
     ban_explore = BAN_EXPLORE
 
@@ -520,9 +663,7 @@ async def openai_chat_completions(req: Request):
     else:
         model = _resolve_model_name(body_model)
 
-    req.state.request_id = uuid4().hex
-    req.state.started = datetime.now()
-    req.state.body = dict(body)
+    req.state.model = model
     host, port = req.scope["server"][:2]
     listeners = req.app.state.listeners
     req.state.provider, target = listeners.get((host, port)) or listeners[("0.0.0.0", port)]
@@ -575,7 +716,7 @@ async def openai_chat_completions(req: Request):
 
         if not success:
             if r is not None:
-                _append_index(req, "openai", model, _resp_to_obj(r), 0, 0, success=False, total_attempts=upstream_attempts, error_message=last_exception if last_exception is not None else r.text)
+                _append_index(req, "openai", model, _resp_to_obj(r), success=False, total_attempts=upstream_attempts, error_message=last_exception if last_exception is not None else r.text)
                 return Response(
                     content=r.content,
                     status_code=r.status_code,
@@ -583,21 +724,13 @@ async def openai_chat_completions(req: Request):
                 )
             else:
                 error_msg = str(last_exception) if last_exception else "unknown"
-                _append_index(req, "openai", model, {"error": "max_retries_exceeded", "detail": error_msg}, 0, 0, success=False, total_attempts=upstream_attempts, error_message=last_exception)
+                _append_index(req, "openai", model, {"error": "max_retries_exceeded", "detail": error_msg}, success=False, total_attempts=upstream_attempts, error_message=last_exception)
                 return JSONResponse(
                     status_code=502,
                     content={"error": {"message": f"\u4e0a\u6e38\u591a\u6b21\u5931\u8d25({MAX_RETRIES}\u6b21): {error_msg}", "type": "max_retries_exceeded"}},
                 )
 
-        tok_in, tok_out = 0, 0
-        try:
-            resp_json = r.json()
-            usage = resp_json.get("usage", {})
-            tok_in = usage.get("input_tokens") or usage.get("prompt_tokens") or 0
-            tok_out = usage.get("output_tokens") or usage.get("completion_tokens") or 0
-        except Exception:
-            pass
-        _append_index(req, "openai", model, _resp_to_obj(r), tok_in, tok_out, success=r.status_code < 400, total_attempts=upstream_attempts)
+        _append_index(req, "openai", model, _resp_to_obj(r), success=r.status_code < 400, total_attempts=upstream_attempts)
         return Response(
             content=r.content,
             status_code=r.status_code,
@@ -608,7 +741,6 @@ async def openai_chat_completions(req: Request):
     async def sse_passthrough() -> AsyncIterator[bytes]:
         up_chunks: List[Any] = []
         log_buf = bytearray()
-        is_responses = req.url.path.endswith("/responses")
         connection_established = False
         upstream_status = None
         log_error = None
@@ -694,47 +826,12 @@ async def openai_chat_completions(req: Request):
             yield f"data: {json.dumps(error_data, ensure_ascii=False)}\n\n".encode("utf-8")
             yield b"data: [DONE]\n\n"
         finally:
-            log_error = sys.exc_info()[1] or log_error
+            _append_stream_index(
+                req, "openai", model, up_chunks, log_buf, upstream_status,
+                connection_established, upstream_attempts, sys.exc_info()[1] or log_error,
+            )
 
-            # 按完整事件合并 data；Chat 用 [DONE]，Responses 用 response.completed。
-            sse_text = log_buf.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
-            stream_done = False
-            for event in sse_text.split("\n\n")[:-1]:
-                data_part = "\n".join(line[5:].removeprefix(" ") for line in event.split("\n")
-                                      if line == "data" or line.startswith("data:"))
-                if data_part == "[DONE]":
-                    if not is_responses:
-                        stream_done = True
-                elif data_part:
-                    try:
-                        chunk = json.loads(data_part)
-                        up_chunks.append(chunk)
-                        if isinstance(chunk, dict):
-                            if is_responses and chunk.get("type") == "response.completed":
-                                stream_done = True
-                            if chunk.get("error") or chunk.get("type") in ("error", "response.failed", "response.incomplete"):
-                                log_error = data_part
-                    except json.JSONDecodeError:
-                        log_error = data_part
-
-            # 只读取上游已返回的 usage；客户端关闭时也保留已收到的 Token 用量。
-            _tok_in, _tok_out = 0, 0
-            for _c in up_chunks:
-                if isinstance(_c, dict):
-                    _u = _c.get("usage") or (_c.get("response") or {}).get("usage") or {}
-                    if _u:
-                        _tok_in = _tok_in or (_u.get("input_tokens") or _u.get("prompt_tokens") or 0)
-                        _tok_out = _tok_out or (_u.get("output_tokens") or _u.get("completion_tokens") or 0)
-
-            # 统一分类，正常收尾取消也保留原始诊断信息。
-            _append_index(req, "openai", model, {
-                "type": "openai_passthrough_sse_capture", "chunks": up_chunks,
-                "headers": {"content-type": "text/event-stream"},
-                "status_code": upstream_status,
-            }, _tok_in, _tok_out, success=connection_established,
-                total_attempts=upstream_attempts, error_message=log_error, stream_done=stream_done)
-
-    return StreamingResponse(
+    return _ModelStreamingResponse(
         sse_passthrough(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},

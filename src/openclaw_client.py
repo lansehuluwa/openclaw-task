@@ -15,6 +15,7 @@ import logging
 import random
 import shutil
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
@@ -32,8 +33,10 @@ except ImportError:  # pragma: no cover - SDK 版本差异兜底
 from openclaw_sdk.core.types import ExecutionResult
 from openclaw_sdk.gateway.protocol import ProtocolGateway
 
-from src.workspace import BaseWorkspaceManager, copy_path
+from src.bg_watch import _new_messages_since
 from src.config import AgentModelConfig, warn_agent_model_conflict
+from src.evaluator.trajectory import extract_tool_calls
+from src.workspace import BaseWorkspaceManager, copy_path
 
 logger = logging.getLogger("harness_automation")
 
@@ -55,6 +58,7 @@ _ENSURE_CONNECTED_TIMEOUT = 3600
 EXECUTION_MAX_ATTEMPTS = 5
 EXECUTION_RETRY_WAIT_SECONDS = 60
 EXECUTION_HISTORY_FALLBACK_DELAY_SECONDS = 3
+TOOL_LOG_RPC_TIMEOUT_SECONDS = 2.0
 EXECUTION_HISTORY_FALLBACK_LIMIT = 50
 EXECUTION_HISTORY_FALLBACK_MAX_POLLS = 40
 EXECUTION_HISTORY_FALLBACK_POLL_INTERVAL_SECONDS = 30.0
@@ -87,6 +91,7 @@ class ResilientGateway(ProtocolGateway):
         self._last_seq: int = 0
         self._state: str = "disconnected"
         self._degraded: bool = False
+        self._turn_tools: dict[str, dict[tuple[str, str], float | None]] = {}
 
     async def _do_connect(self) -> None:
         from openclaw_sdk.gateway.protocol import _load_token
@@ -125,6 +130,13 @@ class ResilientGateway(ProtocolGateway):
         self._connected = True
         self._last_activity = time.monotonic()
         self._state = "ready"
+        try:
+            # session.tool 订阅随 WebSocket 断开失效，因此每次连接后重新注册。
+            await asyncio.wait_for(
+                super().call("sessions.subscribe", {}), timeout=TOOL_LOG_RPC_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            logger.debug("工具实时日志订阅不可用: %s", type(exc).__name__)
 
     async def _reader_loop(self) -> None:
         try:
@@ -306,7 +318,42 @@ class ResilientGateway(ProtocolGateway):
                 self._degraded = True
                 self._state = "degraded"
             self._last_seq = seq
+        if msg.get("event") in ("agent", "session.tool"):
+            self._log_tool_event(msg.get("payload"))
         await super()._route_message(msg)
+
+    def _log_tool_event(self, payload: Any) -> None:
+        if not isinstance(payload, dict) or payload.get("stream") != "tool":
+            return
+        session = payload.get("sessionKey")
+        data = payload.get("data")
+        if not isinstance(session, str) or session not in self._turn_tools:
+            return
+        if not isinstance(data, dict) or data.get("hideFromChannelProgress"):
+            return
+        phase = data.get("phase")
+        run_id, call_id, tool = payload.get("runId"), data.get("toolCallId"), data.get("name")
+        if not all(isinstance(value, str) and value for value in (run_id, call_id, tool)):
+            return
+        calls = self._turn_tools[session]
+        key = (run_id, call_id)
+        if phase == "start" and key not in calls:
+            calls[key] = time.monotonic()
+            arguments = data.get("args")
+            preview = str(arguments)[:160] if arguments is not None else ""
+            logger.info("工具开始 session=%s run=%s tool=%s 调用=%r", session, run_id, tool, preview)
+        elif phase == "result" and (key not in calls or calls[key] is not None):
+            started = calls.get(key)
+            calls[key] = None
+            elapsed = f"{time.monotonic() - started:.2f}秒" if started is not None else "未知"
+            failed = bool(data.get("isError"))
+            result = data.get("result") if failed else None
+            detail = f" 失败详情={str(result)[:240]!r}" if result is not None else ""
+            logger.log(
+                logging.WARNING if failed else logging.INFO,
+                "工具%s session=%s run=%s tool=%s 耗时=%s%s",
+                "失败" if failed else "完成", session, run_id, tool, elapsed, detail,
+            )
 
     @property
     def state(self) -> str:
@@ -576,10 +623,18 @@ async def openclaw_check_readyz(client: OpenClawClient) -> None:
         logger.warning("gateway readyz 未就绪: %s", body)
 
 
+@dataclass
+class _ExecutionProgress:
+    attempts: int = 0
+    failure_reason: str = "error"
+    before_history: list[dict[str, Any]] = field(default_factory=list)
+    latest_history: list[dict[str, Any]] | None = None
+
+
 def make_openclaw_execute_with_retry(client: OpenClawClient):
     """返回 OpenClaw 执行闭包,包含 history 兜底和连接重试。"""
 
-    async def execute_with_retry(agent, query_text: str, options):
+    async def run_turn(agent, query_text: str, options, progress: _ExecutionProgress):
         max_attempts = EXECUTION_MAX_ATTEMPTS
 
         def extract_message_text(message: Any) -> str:
@@ -674,6 +729,7 @@ def make_openclaw_execute_with_retry(client: OpenClawClient):
                     await asyncio.sleep(poll_interval)
                 try:
                     after_history = await fetch_history()
+                    progress.latest_history = after_history
                 except Exception as e:
                     logger.debug("history_fallback 第 %d/%d 次查询失败: %s", poll, max_polls, e)
                     continue
@@ -685,7 +741,9 @@ def make_openclaw_execute_with_retry(client: OpenClawClient):
 
         # 重试沿用首次发送前的基线,避免漏掉原请求的回复。
         before_history = await fetch_history()  # 读取失败直接上抛,避免把旧回复当作新结果
+        progress.before_history = before_history
         for attempt in range(1, max_attempts + 1):
+            progress.attempts = attempt
             try:
                 result = await agent.execute(query_text, options=options)
                 if result is not None:
@@ -698,6 +756,7 @@ def make_openclaw_execute_with_retry(client: OpenClawClient):
                     if not no_response and (
                         reason in {"aborted", "error", "timeout", "length", "max_tokens"} or not result.success
                     ):
+                        progress.failure_reason = reason or "error"
                         raise RuntimeError(error_message or f"Agent ended with {reason}")  # 有部分文本也不能算成功
                     if result.success and result.content.strip() and reason in {"complete", "stop", "end_turn"}:
                         return result, False  # 原始结果,未经过 history 兜底
@@ -751,5 +810,66 @@ def make_openclaw_execute_with_retry(client: OpenClawClient):
                     attempt, max_attempts, EXECUTION_RETRY_WAIT_SECONDS,
                 )
                 await asyncio.sleep(EXECUTION_RETRY_WAIT_SECONDS)
+
+    async def execute_with_retry(agent, query_text: str, options):
+        session = agent.session_key
+        agent_id = getattr(agent, "agent_id", None)
+        if not agent_id:
+            parts = session.split(":", 2)
+            agent_id = parts[1] if len(parts) == 3 and parts[0] == "agent" else "未知"
+        timeout = getattr(options, "timeout_seconds", None)
+        started = time.monotonic()
+        progress = _ExecutionProgress()
+        gateway = client.gateway
+        tool_progress = {}
+        track_tools = isinstance(gateway, ResilientGateway) and session not in gateway._turn_tools
+        if track_tools:
+            gateway._turn_tools[session] = tool_progress
+        logger.info(
+            "开始执行 agent=%s session=%s timeout=%s", agent_id, session,
+            f"{timeout}秒" if timeout is not None else "未设置",
+        )
+
+        status, reason, level = "成功", "未知", logging.INFO
+        reply_source, error_type = "-", None
+        try:
+            result, from_history = await run_turn(agent, query_text, options, progress)
+            if track_tools and None not in tool_progress.values():
+                try:
+                    history = progress.latest_history if from_history else await asyncio.wait_for(
+                        gateway.chat_history(session, limit=EXECUTION_HISTORY_FALLBACK_LIMIT),
+                        timeout=TOOL_LOG_RPC_TIMEOUT_SECONDS,
+                    )
+                    for call in extract_tool_calls(_new_messages_since(progress.before_history, history or [])):
+                        failed = bool(call.output and call.output.startswith("[error] "))
+                        tool_state = "失败" if failed else "完成" if call.output is not None else "结果未记录"
+                        detail = f" 失败详情={call.output[:240]!r}" if failed else ""
+                        logger.log(
+                            logging.WARNING if failed else logging.INFO,
+                            "工具%s session=%s tool=%s 来源=历史记录%s",
+                            tool_state, session, call.tool, detail,
+                        )
+                except Exception as exc:
+                    logger.debug("读取工具历史摘要失败 session=%s error_type=%s", session, type(exc).__name__)
+            reason = result.stop_reason or "未知"
+            reply_source = "历史兜底" if from_history else "网关"
+            return result, from_history
+        except asyncio.CancelledError:
+            status, reason, level = "取消", "cancelled", logging.WARNING
+            raise
+        except Exception as exc:
+            reason = "timeout" if isinstance(exc, asyncio.TimeoutError) else progress.failure_reason
+            status, level = ("超时" if reason == "timeout" else "失败"), logging.ERROR
+            error_type = type(exc).__name__
+            raise
+        finally:
+            if track_tools:
+                gateway._turn_tools.pop(session, None)
+            logger.log(
+                level, "执行结束 status=%s agent=%s session=%s stop_reason=%s 耗时=%.2f秒 尝试=%d 回复来源=%s%s",
+                status, agent_id, session, reason, time.monotonic() - started, progress.attempts, reply_source,
+                f" error_type={error_type}" if error_type else "",
+            )
+
 
     return execute_with_retry
